@@ -222,7 +222,12 @@ public actor RTMPStream {
     private var videoTimestamp: RTMPTimestamp<CMTime> = .init()
     private var requestTimeout = RTMPConnection.defaultRequestTimeout
     private var expectedResponse: Code?
-    package var bitRateStrategy: (any StreamBitRateStrategy)?
+    /// A bitrate regulation strategy, applied as RTMPConnection dispatches NetworkMonitorEvents
+    /// to this stream (see dispatch(_:) below). Public (was package-scoped) so apps consuming
+    /// this library can assign e.g. StreamVideoAdaptiveBitRateStrategy without needing a custom
+    /// fork-internal API — set this only on a stream whose resolution should adapt to network
+    /// conditions; leave it nil on one (e.g. a local-recording-only stream) that must stay fixed.
+    public var bitRateStrategy: (any StreamBitRateStrategy)?
     private var statusContinuation: AsyncStream<RTMPStatus>.Continuation?
     nonisolated(unsafe) private var mixerAudioContinuation: AsyncStream<(AVAudioPCMBuffer, AVAudioTime)>.Continuation?
     nonisolated(unsafe) private var mixerVideoContinuation: AsyncStream<CMSampleBuffer>.Continuation?
