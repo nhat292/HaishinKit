@@ -559,6 +559,15 @@ public actor RTMPStream {
         try await pause(!isPaused)
     }
 
+    /// Sets the bitrate regulation strategy applied as NetworkMonitorEvents are dispatched to
+    /// this stream (see bitRateStrategy and dispatch(_:) above). A dedicated method rather than
+    /// a directly-assignable property from outside the actor: Swift allows an actor's isolated
+    /// var to be read with `await` from elsewhere, but not written — only code running inside
+    /// the actor (such as this method) may mutate it.
+    public func setBitRateStrategy(_ strategy: (any StreamBitRateStrategy)?) {
+        bitRateStrategy = strategy
+    }
+
     func doOutput(_ type: RTMPChunkType, chunkStreamId: RTMPChunkStreamId, message: some RTMPMessage) {
         Task {
             let length = await connection?.doOutput(type, chunkStreamId: chunkStreamId, message: message) ?? 0
