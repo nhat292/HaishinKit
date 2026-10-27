@@ -128,6 +128,11 @@ public actor StreamRecorder {
     private var dimensions: CMVideoDimensions = .init(width: 0, height: 0)
     nonisolated(unsafe) private var inputContinuation: AsyncStream<CMSampleBuffer>.Continuation?
     private var inputConsumerTask: Task<Void, Never>?
+    // See setVideoPassthrough(_:)'s doc comment. nonisolated(unsafe): read
+    // from the nonisolated StreamOutput/MediaMixerOutput callbacks below,
+    // same treatment as inputContinuation above — set once before
+    // recording starts, not mutated concurrently with those reads.
+    nonisolated(unsafe) private var isVideoPassthrough = false
 
     /// Creates a new recorder.
     public init() {
@@ -245,6 +250,27 @@ public actor StreamRecorder {
         }
     }
 
+    /// When true, the video `AVAssetWriterInput` is created to accept
+    /// already-compressed samples directly (no re-encode) — fed via
+    /// appendCompressed(_:) from an already-encoded source (e.g. a
+    /// stream's own encoder output) — instead of transcoding raw ones.
+    /// Audio is unaffected either way: always transcoded from raw samples
+    /// as before. Call this before startRecording(); has no effect on an
+    /// already-created writer input.
+    public func setVideoPassthrough(_ passthrough: Bool) {
+        isVideoPassthrough = passthrough
+    }
+
+    /// Appends an externally-encoded (compressed) video sample buffer
+    /// directly, bypassing this recorder's own encoder — see
+    /// setVideoPassthrough(_:). Safe to call even when passthrough mode
+    /// isn't set; the sample is simply queued like any other (but will be
+    /// rejected downstream by the still-transcoding writer input in that
+    /// case, same as feeding it a mismatched raw buffer would be).
+    nonisolated public func appendCompressed(_ sampleBuffer: CMSampleBuffer) {
+        inputContinuation?.yield(sampleBuffer)
+    }
+
     private func makeOutputURL(_ url: URL?) -> URL {
         guard let url else {
             return moviesDirectory.appendingPathComponent(UUID().uuidString).appendingPathExtension(Self.defaultPathExtension)
@@ -320,23 +346,27 @@ public actor StreamRecorder {
             return writerInputs[mediaType]
         }
 
-        var outputSettings: [String: Any] = [:]
-        if let settings = self.settings[mediaType] {
+        // Passthrough: nil outputSettings tells AVAssetWriterInput the
+        // samples it'll receive (via appendCompressed(_:)) are already
+        // compressed — mux them as-is instead of transcoding. See
+        // setVideoPassthrough(_:).
+        let outputSettings: [String: Any]?
+        if mediaType == .video && isVideoPassthrough {
+            outputSettings = nil
+        } else if let settings = self.settings[mediaType] {
+            var builtSettings: [String: Any] = [:]
             switch mediaType {
             case .audio:
-                guard
-                    let format = sourceFormatHint,
-                    let inSourceFormat = format.audioStreamBasicDescription else {
-                    break
-                }
-                for (key, value) in settings {
-                    switch key {
-                    case AVSampleRateKey:
-                        outputSettings[key] = Self.isZero(value) ? inSourceFormat.mSampleRate : value
-                    case AVNumberOfChannelsKey:
-                        outputSettings[key] = Self.isZero(value) ? Int(inSourceFormat.mChannelsPerFrame) : value
-                    default:
-                        outputSettings[key] = value
+                if let format = sourceFormatHint, let inSourceFormat = format.audioStreamBasicDescription {
+                    for (key, value) in settings {
+                        switch key {
+                        case AVSampleRateKey:
+                            builtSettings[key] = Self.isZero(value) ? inSourceFormat.mSampleRate : value
+                        case AVNumberOfChannelsKey:
+                            builtSettings[key] = Self.isZero(value) ? Int(inSourceFormat.mChannelsPerFrame) : value
+                        default:
+                            builtSettings[key] = value
+                        }
                     }
                 }
             case .video:
@@ -344,16 +374,19 @@ public actor StreamRecorder {
                 for (key, value) in settings {
                     switch key {
                     case AVVideoHeightKey:
-                        outputSettings[key] = Self.isZero(value) ? Int(dimensions.height) : value
+                        builtSettings[key] = Self.isZero(value) ? Int(dimensions.height) : value
                     case AVVideoWidthKey:
-                        outputSettings[key] = Self.isZero(value) ? Int(dimensions.width) : value
+                        builtSettings[key] = Self.isZero(value) ? Int(dimensions.width) : value
                     default:
-                        outputSettings[key] = value
+                        builtSettings[key] = value
                     }
                 }
             default:
                 break
             }
+            outputSettings = builtSettings
+        } else {
+            outputSettings = [:]
         }
 
         var input: AVAssetWriterInput?
@@ -373,6 +406,11 @@ public actor StreamRecorder {
 extension StreamRecorder: StreamOutput {
     // MARK: HKStreamOutput
     nonisolated public func stream(_ stream: some StreamConvertible, didOutput video: CMSampleBuffer) {
+        // In passthrough mode, video arrives via appendCompressed(_:)
+        // instead (see setVideoPassthrough(_:)) — ignore the raw buffer to
+        // avoid feeding both a raw AND a compressed sample for the same
+        // frame into one (compressed-only) writer input.
+        guard !isVideoPassthrough else { return }
         inputContinuation?.yield(video)
     }
 
@@ -387,6 +425,9 @@ extension StreamRecorder: StreamOutput {
 extension StreamRecorder: MediaMixerOutput {
     // MARK: MediaMixerOutput
     nonisolated public func mixer(_ mixer: MediaMixer, didOutput sampleBuffer: CMSampleBuffer) {
+        // See the StreamOutput conformance above for why this is skipped
+        // in passthrough mode.
+        guard !isVideoPassthrough else { return }
         inputContinuation?.yield(sampleBuffer)
     }
 

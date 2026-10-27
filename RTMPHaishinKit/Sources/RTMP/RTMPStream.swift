@@ -228,6 +228,18 @@ public actor RTMPStream {
     /// fork-internal API — set this only on a stream whose resolution should adapt to network
     /// conditions; leave it nil on one (e.g. a local-recording-only stream) that must stay fixed.
     public var bitRateStrategy: (any StreamBitRateStrategy)?
+    /// When set, each compressed video sample this stream sends over RTMP is
+    /// also mirrored to this recorder (via its appendCompressed(_:), with
+    /// setVideoPassthrough(true) already set on it) — shares one encode
+    /// between live streaming and a local recording, instead of running two
+    /// independent encoders, when both want the exact same resolution/fps.
+    /// Deliberately mirrored from inside publish()'s own single consumer of
+    /// the compressed video stream (see below) rather than by having the
+    /// recorder subscribe to it independently: an AsyncStream from
+    /// VideoCodec.outputStream only supports one subscriber — a second,
+    /// independent subscription would silently steal frames away from this
+    /// stream's own RTMP send loop instead of adding a second reader.
+    public var compressedVideoRecorder: StreamRecorder?
     private var statusContinuation: AsyncStream<RTMPStatus>.Continuation?
     nonisolated(unsafe) private var mixerAudioContinuation: AsyncStream<(AVAudioPCMBuffer, AVAudioTime)>.Continuation?
     nonisolated(unsafe) private var mixerVideoContinuation: AsyncStream<CMSampleBuffer>.Continuation?
@@ -408,6 +420,11 @@ public actor RTMPStream {
             Task {
                 for await video in outgoing.videoOutputStream {
                     append(video)
+                    // See compressedVideoRecorder's doc comment — mirrored
+                    // here, inside this stream's own single consumer of the
+                    // compressed output, rather than via a second,
+                    // independent subscription.
+                    compressedVideoRecorder?.appendCompressed(video)
                 }
             }
             Task {
@@ -566,6 +583,14 @@ public actor RTMPStream {
     /// the actor (such as this method) may mutate it.
     public func setBitRateStrategy(_ strategy: (any StreamBitRateStrategy)?) {
         bitRateStrategy = strategy
+    }
+
+    /// Sets compressedVideoRecorder — see its own doc comment. A dedicated
+    /// method for the same reason setBitRateStrategy(_:) exists: an actor's
+    /// isolated var can be read with `await` from outside, but not written
+    /// that way.
+    public func setCompressedVideoRecorder(_ recorder: StreamRecorder?) {
+        compressedVideoRecorder = recorder
     }
 
     func doOutput(_ type: RTMPChunkType, chunkStreamId: RTMPChunkStreamId, message: some RTMPMessage) {
